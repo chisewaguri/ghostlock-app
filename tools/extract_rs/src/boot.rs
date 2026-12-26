@@ -86,8 +86,11 @@ fn decompress_lz4_block(input: &[u8], max_output: usize) -> Result<Vec<u8>> {
                 }
             }
         }
-        if ip + lit > input.len() {
+        if ip.checked_add(lit).is_none_or(|end| end > input.len()) {
             return Err(ExtractError::new("truncated LZ4 literals"));
+        }
+        if out.len().checked_add(lit).is_none_or(|len| len > max_output) {
+            return Err(ExtractError::new("LZ4 output exceeds size bound"));
         }
         out.extend_from_slice(&input[ip..ip + lit]);
         ip += lit;
@@ -107,11 +110,16 @@ fn decompress_lz4_block(input: &[u8], max_output: usize) -> Result<Vec<u8>> {
                 }
                 let b = input[ip];
                 ip += 1;
-                mlen += b as usize;
+                mlen = mlen
+                    .checked_add(b as usize)
+                    .ok_or_else(|| ExtractError::new("LZ4 match length overflow"))?;
                 if b != 255 {
                     break;
                 }
             }
+        }
+        if out.len().checked_add(mlen).is_none_or(|len| len > max_output) {
+            return Err(ExtractError::new("LZ4 output exceeds size bound"));
         }
         if off == 0 {
             out.resize(out.len() + mlen, 0);
@@ -124,9 +132,6 @@ fn decompress_lz4_block(input: &[u8], max_output: usize) -> Result<Vec<u8>> {
                 let b = out[start + i];
                 out.push(b);
             }
-        }
-        if out.len() > max_output {
-            return Err(ExtractError::new("LZ4 output exceeds size bound"));
         }
     }
     Ok(out)
@@ -180,6 +185,14 @@ mod tests {
         let out = decompress_lz4_legacy_frame(&frame).expect("chunked frame must decode");
         assert_eq!(out, expected);
     }
+
+    #[test]
+    fn lz4_rejects_oversized_match_before_allocating() {
+        // 0x0f token: 0 literals, offset 0, extended match length 19 + 255 + 1 = 275 > max_output 64.
+        let data = [0x0f, 0x00, 0x00, 0xff, 0x01];
+        let err = decompress_lz4_block(&data, 64).unwrap_err();
+        assert!(err.to_string().contains("exceeds size bound"));
+    }
 }
 
 pub struct BootImage {
@@ -222,7 +235,9 @@ impl BootImage {
             )));
         }
         let start = align(header_size, PAGE_SIZE);
-        let end = start + kernel_size;
+        let end = start
+            .checked_add(kernel_size)
+            .ok_or_else(|| ExtractError::new("kernel payload exceeds boot image"))?;
         if end > raw.len() {
             return Err(ExtractError::new("kernel payload exceeds boot image"));
         }

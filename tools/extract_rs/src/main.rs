@@ -179,13 +179,23 @@ fn resolve_kallsyms(
         .map_err(|err| ExtractError::kallsyms(err.to_string()))
 }
 
+struct TempDirGuard(PathBuf);
+
+impl Drop for TempDirGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
 fn run(cli: &Cli) -> Result<i32> {
     let mut boot_path = cli.image.clone();
     let mut xbl_path = cli.xbl_config.clone();
     let work_root = cli.work_dir.clone().unwrap_or_else(std::env::temp_dir);
+    let mut _payload_work_dir_guard: Option<TempDirGuard> = None;
 
     if payload::looks_like_payload(cli.image.to_string_lossy().as_ref()) {
         let work_dir = work_root.join(format!("ghostlock-payload-{}", std::process::id()));
+        _payload_work_dir_guard = Some(TempDirGuard(work_dir.clone()));
         let input = cli.image.to_string_lossy();
         // Header + manifest only, then selective download of the partitions
         // the analysis needs; an empty list would pull the whole payload.
@@ -242,7 +252,7 @@ fn run(cli: &Cli) -> Result<i32> {
     // stop early when remove_waiter() is fixed.
     match ensure_rtmutex_43499_unpatched(&boot.kernel, &rel_symbols, &sorted_offsets) {
         Ok(remove_waiter) => eprintln!(
-            "info: (CVE-2026-43499 primitive present \
+            "info: CVE-2026-43499 primitive present \
              (remove_waiter@{remove_waiter:#x} still uses current)"
         ),
         Err(err) => {

@@ -147,12 +147,16 @@ pub fn recover_kernel_phys_load(path: &Path) -> Result<u64> {
                     }
                     p += 4;
                 } else if token == FDT_PROP {
-                    if p + 12 > data.len() || stack.is_empty() {
+                    if p + 12 > struct_end || stack.is_empty() {
                         return Err(ExtractError::new("invalid property"));
                     }
                     let size = rd_be_u32(&data, p + 4) as usize;
                     let name_off = rd_be_u32(&data, p + 8) as usize;
-                    if name_off >= strings_size || p + 12 + size > struct_end {
+                    let val_end = p
+                        .checked_add(12)
+                        .and_then(|v| v.checked_add(size))
+                        .ok_or_else(|| ExtractError::new("invalid property"))?;
+                    if name_off >= strings_size || val_end > struct_end {
                         return Err(ExtractError::new("invalid property"));
                     }
                     let ns = strings_start + name_off;
