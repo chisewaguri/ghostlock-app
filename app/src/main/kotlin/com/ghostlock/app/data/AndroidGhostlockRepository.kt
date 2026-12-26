@@ -25,12 +25,14 @@ import kotlinx.coroutines.withContext
 import org.json.JSONArray
 import org.json.JSONObject
 import org.json.JSONTokener
+import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.IOException
 import java.io.RandomAccessFile
 import java.nio.charset.StandardCharsets
 import java.util.Locale
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
 
 /** Android implementation of the domain repository. All platform I/O lives here. */
@@ -46,29 +48,45 @@ class AndroidGhostlockRepository(context: Context) : GhostlockRepository {
     private val offsetsFile get() = File(filesDir, OffsetsFileName)
     private val cpuPairs = mutableListOf<CpuPair>()
     private val cpuPairLabels = mutableListOf<String>()
+    private val cpuPairsInitialized = AtomicBoolean(false)
+    @Volatile
     private var selectedCpuPair = 0
+    @Volatile
     private var safeModeEnabled = false
+    @Volatile
     private var routeChoiceIndex = 0
+    @Volatile
     private var shizukuEnabled = false
     private var pendingParsedEntries: JSONArray? = null
 
-    init {
-        buildCpuPairs()
-        restoreCpuPair()
+    private fun ensureCpuPairsInitialized() {
+        if (cpuPairsInitialized.get()) return
+        synchronized(cpuPairs) {
+            if (cpuPairsInitialized.get()) return
+            buildCpuPairs()
+            restoreCpuPair()
+            cpuPairsInitialized.set(true)
+        }
     }
 
     override suspend fun snapshot(): KernelSnapshot {
-        val choices = feasibleRoutes()
+        ensureCpuPairsInitialized()
+        val version = System.getProperty("os.version", "unknown").orEmpty()
+        val importedEntry = findImportedOffsets(version)
+        val choices = feasibleRoutes(version, importedEntry)
+        val (pairsSnapshot, labelsSnapshot) = synchronized(cpuPairs) {
+            cpuPairs.toList() to cpuPairLabels.toList()
+        }
         return KernelSnapshot(
             deviceName = resolveDeviceName(),
-            kernelRelease = System.getProperty("os.version", "unknown").orEmpty(),
+            kernelRelease = version,
             socName = resolveSocName(),
-            kernelSupported = isKernelSupported(),
-            cpuPairs = cpuPairs.toList(),
-            cpuPairLabels = cpuPairLabels.toList(),
+            kernelSupported = isKernelSupported(version, importedEntry),
+            cpuPairs = pairsSnapshot,
+            cpuPairLabels = labelsSnapshot,
             selectedCpuPair = selectedCpuPair,
             safeModeEnabled = safeModeEnabled,
-            routeChoiceIndex = if (routeChoiceIndex < choices.size) routeChoiceIndex else 0,
+            routeChoiceIndex = if (routeChoiceIndex in 0..choices.size) routeChoiceIndex else 0,
             routeChoices = choices,
             routeSelectable = choices.size > 1,
             shizukuEnabled = shizukuEnabled,
@@ -77,11 +95,14 @@ class AndroidGhostlockRepository(context: Context) : GhostlockRepository {
     }
 
     override fun selectCpuPair(index: Int) {
-        if (index !in cpuPairs.indices) return
-        selectedCpuPair = index
+        val pair = synchronized(cpuPairs) {
+            if (index !in cpuPairs.indices) return
+            selectedCpuPair = index
+            cpuPairs[index]
+        }
         appContext.getSharedPreferences("ghostlock_prefs", Context.MODE_PRIVATE)
             .edit {
-                putString("cpu_pair", cpuPairs[index].toString())
+                putString("cpu_pair", pair.toString())
             }
     }
 
@@ -236,6 +257,9 @@ class AndroidGhostlockRepository(context: Context) : GhostlockRepository {
             require(binary.isFile) { "missing native binary: ${binary.absolutePath}" }
             val ksud = prepareKsud(workDir, onLog)
             if (ksud != null) onLog("ksud ready") else onLog("warning: ksud not found")
+            val version = System.getProperty("os.version", "").orEmpty()
+            val choices = feasibleRoutes(version, findImportedOffsets(version))
+            val forcedRoute = if (routeChoiceIndex > 0) choices.getOrNull(routeChoiceIndex - 1) else null
             if (shizukuEnabled) {
                 // no fallback to direct exec: a second chain over a half-run one
                 // is what corrupts data
@@ -250,8 +274,7 @@ class AndroidGhostlockRepository(context: Context) : GhostlockRepository {
                     offsets = offsetsFile,
                     pair = pair,
                     safeMode = safeModeEnabled,
-                    forcedRoute = feasibleRoutes().getOrNull(routeChoiceIndex)
-                        ?.takeIf { routeChoiceIndex > 0 },
+                    forcedRoute = forcedRoute,
                     onLog = onLog,
                 )
             }
@@ -295,8 +318,8 @@ class AndroidGhostlockRepository(context: Context) : GhostlockRepository {
                     if (safeModeEnabled) environment()["GHOSTLOCK_DISABLE_MODULES"] = "1"
                     // index 0 is auto, the rest force a route. env restricts the
                     // native eligible set, it never enables one.
-                    if (routeChoiceIndex > 0) {
-                        environment()["GHOSTLOCK_ROUTE"] = feasibleRoutes().getOrNull(routeChoiceIndex - 1) ?: ""
+                    if (forcedRoute != null) {
+                        environment()["GHOSTLOCK_ROUTE"] = forcedRoute
                     }
                 }
             try {
@@ -416,52 +439,54 @@ class AndroidGhostlockRepository(context: Context) : GhostlockRepository {
     )
 
     // mirrors fit_pselect/fit_tcp/fit_mcast in src/core/util.c
-    private fun mcastFeasible(): Boolean {
-        val waiterOff = scalarValue("mcast_waiter_off") ?: 0L
-        val bufferSize = scalarValue("mcast_buffer_size") ?: 0L
-        val lockOffset = scalarValue("mcast_lock_offset") ?: 0L
+    private fun mcastFeasible(version: String, imported: KernelOffsets?): Boolean {
+        val waiterOff = scalarValue(version, imported, "mcast_waiter_off") ?: 0L
+        val bufferSize = scalarValue(version, imported, "mcast_buffer_size") ?: 0L
+        val lockOffset = scalarValue(version, imported, "mcast_lock_offset") ?: 0L
         return waiterOff > 0 && bufferSize > 0 &&
                 waiterOff + lockOffset + 8 <= bufferSize
     }
 
-    private fun pselectFeasible(): Boolean = (scalarValue("pselect_waiter_off") ?: 0L) >= 0
+    private fun pselectFeasible(version: String, imported: KernelOffsets?): Boolean =
+        (scalarValue(version, imported, "pselect_waiter_off") ?: 0L) >= 0
 
-    private fun compactFeasible(): Boolean = (scalarValue("compact_waiter") ?: 0L) != 0L
+    private fun compactFeasible(version: String, imported: KernelOffsets?): Boolean =
+        (scalarValue(version, imported, "compact_waiter") ?: 0L) != 0L
 
     // mirrors fit_tcp in src/core/util.c: the plant writes past the end of the
     // 5.x struct, so only 6.x compact kernels take it
-    private fun tcpFeasible(): Boolean =
-        compactFeasible() && !System.getProperty("os.version", "").orEmpty().startsWith("5.")
+    private fun tcpFeasible(version: String, imported: KernelOffsets?): Boolean =
+        compactFeasible(version, imported) && !version.startsWith("5.")
 
     /** feasible routes in native priority order, mcast > tcp > pselect */
-    private fun feasibleRoutes(): List<String> =
+    private fun feasibleRoutes(version: String, imported: KernelOffsets?): List<String> =
         buildList {
-            if (mcastFeasible()) add("mcast")
-            if (tcpFeasible()) add("tcp")
-            if (pselectFeasible()) add("pselect")
+            if (mcastFeasible(version, imported)) add("mcast")
+            if (tcpFeasible(version, imported)) add("tcp")
+            if (pselectFeasible(version, imported)) add("pselect")
         }
 
-    private fun isKernelSupported(): Boolean {
-        val version = System.getProperty("os.version", "").orEmpty()
-        if (version !in SupportedKernels.UNAMES && !importedOffsetsMatch(version)) return false
-        return mcastFeasible() || compactFeasible() || pselectFeasible()
+    private fun isKernelSupported(version: String, imported: KernelOffsets?): Boolean {
+        if (version !in SupportedKernels.UNAMES && imported == null) return false
+        return mcastFeasible(version, imported) ||
+                compactFeasible(version, imported) ||
+                pselectFeasible(version, imported)
     }
 
-    private fun scalarValue(name: String): Long? {
-        val version = System.getProperty("os.version", "").orEmpty()
-        // an imported entry overrides the built-in one, a member it omits keeps the built-in
-        // value, as in select_offsets. first match wins, same as load_offsets_json
-        val entries = readOffsetsFile(offsetsFile)
-        val imported = (0 until (entries?.length() ?: 0))
-            .mapNotNull { entries?.optJSONObject(it) }
+    private fun findImportedOffsets(version: String): KernelOffsets? {
+        val entries = readOffsetsFile(offsetsFile) ?: return null
+        // first match wins, same as load_offsets_json
+        return (0 until entries.length())
+            .asSequence()
+            .mapNotNull { entries.optJSONObject(it) }
             .firstOrNull { it.optString("release", "") == version }
-            ?.let { toKernelOffsets(it).scalars[name] }
-        return imported ?: SupportedKernels.BUILTIN[version]?.get(name)
+            ?.let(::toKernelOffsets)
     }
 
-    private fun importedOffsetsMatch(version: String): Boolean {
-        val entries = readOffsetsFile(offsetsFile) ?: return false
-        return (0 until entries.length()).any { entries.optJSONObject(it)?.optString("release") == version }
+    private fun scalarValue(version: String, imported: KernelOffsets?, name: String): Long? {
+        // an imported entry overrides the built-in one, a member it omits keeps the built-in
+        // value, as in select_offsets.
+        return imported?.scalars?.get(name) ?: SupportedKernels.BUILTIN[version]?.get(name)
     }
 
     private fun buildCpuPairs() {
@@ -623,20 +648,35 @@ class AndroidGhostlockRepository(context: Context) : GhostlockRepository {
         synchronized(offset) {
             runCatching {
                 RandomAccessFile(logFile, "r").use { file ->
-                    val position = offset.get().takeIf { it <= file.length() } ?: 0L
+                    val length = file.length()
+                    val position = offset.get().takeIf { it <= length } ?: 0L
+                    if (position >= length) return
                     file.seek(position)
+                    var cursor = position
                     var lastComplete = position
-                    val pending = StringBuilder()
+                    val buffer = ByteArray(8192)
+                    val pending = ByteArrayOutputStream()
                     while (true) {
-                        val byte = file.read()
-                        if (byte == -1) break
-                        if (byte == '\n'.code) {
-                            if (pending.isNotEmpty()) onLog(pending.toString())
-                            pending.clear()
-                            lastComplete = file.filePointer
-                        } else {
-                            pending.append(byte.toChar())
+                        val read = file.read(buffer)
+                        if (read <= 0) break
+                        var lineStart = 0
+                        for (i in 0 until read) {
+                            if (buffer[i] == '\n'.code.toByte()) {
+                                if (i > lineStart) {
+                                    pending.write(buffer, lineStart, i - lineStart)
+                                }
+                                if (pending.size() > 0) {
+                                    onLog(pending.toString(StandardCharsets.UTF_8))
+                                    pending.reset()
+                                }
+                                lastComplete = cursor + i + 1
+                                lineStart = i + 1
+                            }
                         }
+                        if (lineStart < read) {
+                            pending.write(buffer, lineStart, read - lineStart)
+                        }
+                        cursor += read
                     }
                     offset.set(lastComplete)
                 }
