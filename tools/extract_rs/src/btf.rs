@@ -65,16 +65,31 @@ impl Btf {
         let type_len = rd_u32(raw, 12) as usize;
         let str_off = rd_u32(raw, 16) as usize;
         let str_len = rd_u32(raw, 20) as usize;
-        if magic != BTF_MAGIC || version != 1 || hdr_len < 24 {
+        if magic != BTF_MAGIC || version != 1 || hdr_len < 24 || hdr_len > raw.len() {
             return Err(ExtractError::new("invalid BTF header"));
         }
-        let types_raw = &raw[hdr_len + type_off..hdr_len + type_off + type_len];
-        let declared = hdr_len + (type_off + type_len).max(str_off + str_len);
+        let type_start = hdr_len
+            .checked_add(type_off)
+            .ok_or_else(|| ExtractError::new("invalid BTF type section"))?;
+        let type_end = type_start
+            .checked_add(type_len)
+            .ok_or_else(|| ExtractError::new("invalid BTF type section"))?;
+        let str_start = hdr_len
+            .checked_add(str_off)
+            .ok_or_else(|| ExtractError::new("invalid BTF string section"))?;
+        let str_end = str_start
+            .checked_add(str_len)
+            .ok_or_else(|| ExtractError::new("invalid BTF string section"))?;
+        if type_end > raw.len() || str_end > raw.len() {
+            return Err(ExtractError::new("truncated BTF sections"));
+        }
+        let types_raw = &raw[type_start..type_end];
+        let declared = type_end.max(str_end);
         let strings = if raw.len() > declared {
             // embedded_btf extended the blob with strings past str_len
-            raw[hdr_len + str_off..].to_vec()
+            raw[str_start..].to_vec()
         } else {
-            raw[hdr_len + str_off..hdr_len + str_off + str_len].to_vec()
+            raw[str_start..str_end].to_vec()
         };
         let mut btf = Btf {
             strings,
@@ -205,11 +220,16 @@ impl Btf {
                     .find(|(k, _)| *k == kind)
                     .map(|(_, u)| *u)
                     .ok_or_else(|| ExtractError::new(format!("unsupported BTF kind {kind}")))?;
-                if kind == KIND_FUNC_PROTO || kind == KIND_DATASEC {
-                    cursor += unit * vlen;
+                let extra = if kind == KIND_FUNC_PROTO || kind == KIND_DATASEC {
+                    unit.checked_mul(vlen)
+                        .ok_or_else(|| ExtractError::new("truncated BTF payload (overflow)"))?
                 } else {
-                    cursor += unit;
+                    unit
+                };
+                if cursor.checked_add(extra).is_none_or(|end| end > types_raw.len()) {
+                    return Err(ExtractError::new("truncated BTF type payload"));
                 }
+                cursor += extra;
             }
             self.by_name.entry(name.clone()).or_default().push(type_id);
             self.types.insert(type_id, item);
@@ -378,4 +398,33 @@ fn find_subslice_in(haystack: &[u8], needle: &[u8], from: usize, to: usize) -> O
         return None;
     }
     (from..=to - needle.len()).find(|&i| &haystack[i..i + needle.len()] == needle)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn btf_rejects_out_of_bounds_header_sections_without_panicking() {
+        let mut raw = vec![0u8; 24];
+        raw[0..2].copy_from_slice(&BTF_MAGIC.to_le_bytes());
+        raw[2] = 1;
+        raw[4..8].copy_from_slice(&24u32.to_le_bytes());
+        raw[8..12].copy_from_slice(&0u32.to_le_bytes());
+        raw[12..16].copy_from_slice(&1024u32.to_le_bytes());
+        assert!(Btf::new(&raw).is_err());
+    }
+
+    #[test]
+    fn btf_rejects_truncated_func_proto_payload() {
+        let mut raw = vec![0u8; 24 + 12];
+        raw[0..2].copy_from_slice(&BTF_MAGIC.to_le_bytes());
+        raw[2] = 1;
+        raw[4..8].copy_from_slice(&24u32.to_le_bytes());
+        raw[12..16].copy_from_slice(&12u32.to_le_bytes());
+        // KIND_FUNC_PROTO (13) with vlen=4 requires 32 extra bytes that are missing.
+        let info: u32 = (KIND_FUNC_PROTO << 24) | 4;
+        raw[24 + 4..24 + 8].copy_from_slice(&info.to_le_bytes());
+        assert!(Btf::new(&raw).is_err());
+    }
 }

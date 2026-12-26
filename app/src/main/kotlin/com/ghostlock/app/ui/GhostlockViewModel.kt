@@ -27,6 +27,7 @@ import kotlinx.coroutines.flow.receiveAsFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import java.util.concurrent.atomic.AtomicBoolean
 
 sealed interface GhostlockEffect {
     data class PickDocument(val request: DocumentRequest) : GhostlockEffect
@@ -44,7 +45,7 @@ class GhostlockViewModel(
     private val effectChannel = Channel<GhostlockEffect>(Channel.BUFFERED)
     private val mutableState = MutableStateFlow(GhostlockUiState())
     private var initialized = false
-    private var running = false
+    private val running = AtomicBoolean(false)
     private val loadKernelSnapshot = LoadKernelSnapshotUseCase(repository)
     private val selectCpuPairUseCase = SelectCpuPairUseCase(repository)
     private val importOffsetsUseCase = ImportOffsetsUseCase(repository)
@@ -127,7 +128,7 @@ class GhostlockViewModel(
     }
 
     fun onCloseExecutionSheet() {
-        if (running && !state.value.executionSheetDismissible) return
+        if (running.get() && !state.value.executionSheetDismissible) return
         mutableState.update { it.copy(executionSheetVisible = false) }
     }
 
@@ -395,14 +396,14 @@ class GhostlockViewModel(
 
     fun onOverwriteDismiss() {
         pendingConfirmation = null
-        running = false
         appendLog("result: overwrite cancelled")
+        val stillRunning = running.get()
         mutableState.update {
             it.copy(
                 overwriteDialogVisible = false,
                 overwriteMessage = "",
-                running = false,
-                executionSheetDismissible = true,
+                running = stillRunning,
+                executionSheetDismissible = !stillRunning,
             )
         }
     }
@@ -484,8 +485,7 @@ class GhostlockViewModel(
     }
 
     private fun beginOperation(): Boolean {
-        if (running) return false
-        running = true
+        if (!running.compareAndSet(false, true)) return false
         mutableState.update {
             it.copy(
                 running = true,
@@ -497,7 +497,7 @@ class GhostlockViewModel(
     }
 
     private fun endOperation() {
-        running = false
+        running.set(false)
         mutableState.update { it.copy(running = false, executionSheetDismissible = true) }
     }
 

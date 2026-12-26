@@ -61,7 +61,7 @@ object ShizukuRunner {
             stage(binary, RemoteBinary, onLog)
             ksud?.takeIf { it.isFile }?.let { stage(it, RemoteKsud, onLog) }
             if (offsets.isFile) {
-                stage(offsets, RemoteOffsets, onLog)
+                stage(offsets, RemoteOffsets, onLog, reuseSameSize = false)
             } else {
                 sh("rm -f $RemoteOffsets")
             }
@@ -70,7 +70,7 @@ object ShizukuRunner {
             onLog("[*] launching $RemoteBinary")
             return drainAndWait(newProcess(arrayOf("sh", "-c", command(pair, safeMode, forcedRoute))), onLog)
         } finally {
-            runCatching { sh("rm -f $RemoteBinary $RemoteKsud") }
+            runCatching { sh("rm -f $RemoteBinary $RemoteKsud $RemoteOffsets") }
             fetchKsuLog(onLog)
         }
     }
@@ -88,8 +88,9 @@ object ShizukuRunner {
             }
             if (safeMode) add("GHOSTLOCK_DISABLE_MODULES=1")
             // env restricts the native eligible set, never enables it
-            if (forcedRoute == "pselect") add("GHOSTLOCK_TCP_ROUTE=0")
-            else if (forcedRoute != null) add("GHOSTLOCK_ROUTE=$forcedRoute")
+            if (forcedRoute != null && forcedRoute.matches(Regex("[a-z0-9_]+"))) {
+                add("GHOSTLOCK_ROUTE=$forcedRoute")
+            }
         }
         return buildString {
             append("exec")
@@ -113,22 +114,27 @@ object ShizukuRunner {
             isDaemon = true
             start()
         }
-        val exited = process.waitForTimeout(RunTimeoutSeconds, TimeUnit.SECONDS)
-        if (!exited) {
-            onLog("[!] shizuku run timed out; killing")
-            process.destroy()
-            process.waitForTimeout(5, TimeUnit.SECONDS)
+        try {
+            val exited = process.waitForTimeout(RunTimeoutSeconds, TimeUnit.SECONDS)
+            if (!exited) {
+                onLog("[!] shizuku run timed out; killing")
+                process.destroy()
+                process.waitForTimeout(5, TimeUnit.SECONDS)
+            }
+            return if (exited) process.exitValue() else -1
+        } finally {
+            // force-unblock the reader: an inherited pipe can outlive the binary
+            runCatching { process.destroy() }
+            runCatching { input.close() }
+            runCatching { process.errorStream.close() }
+            runCatching { reader.join(3000) }
         }
-        // force-unblock the reader: an inherited pipe can outlive the binary
-        runCatching { input.close() }
-        reader.join(3000)
-        return if (exited) process.exitValue() else -1
     }
 
     /** Shell uid cannot read /data/app, so file bytes travel through stdin. wc -c catches truncation. */
-    private fun stage(src: File, dest: String, onLog: (String) -> Unit) {
+    private fun stage(src: File, dest: String, onLog: (String) -> Unit, reuseSameSize: Boolean = true) {
         val want = src.length()
-        if (remoteSize(dest) == want) {
+        if (reuseSameSize && remoteSize(dest) == want) {
             onLog("[*] ${src.name} already staged ($want bytes)")
             return
         }
@@ -136,31 +142,47 @@ object ShizukuRunner {
         val process = newProcess(
             arrayOf("sh", "-c", "rm -f $dest && cat > $dest && chmod 755 $dest && wc -c < $dest")
         )
-        src.inputStream().use { input -> process.outputStream.use { input.copyTo(it) } }
-        val exited = process.waitForTimeout(StageTimeoutSeconds, TimeUnit.SECONDS)
-        val written = if (exited) process.inputStream.bufferedReader().readLine()?.trim()?.toLongOrNull() else null
-        if (!exited || written != want) {
-            process.destroy()
-            throw IOException("staging $dest: wrote $written want $want")
+        try {
+            src.inputStream().use { input -> process.outputStream.use { input.copyTo(it) } }
+            val exited = process.waitForTimeout(StageTimeoutSeconds, TimeUnit.SECONDS)
+            val written = if (exited) {
+                process.inputStream.bufferedReader().use { it.readLine()?.trim()?.toLongOrNull() }
+            } else {
+                null
+            }
+            if (!exited || written != want) {
+                throw IOException("staging $dest: wrote $written want $want")
+            }
+            onLog("[+] staged ok")
+        } finally {
+            runCatching { process.destroy() }
+            runCatching { process.inputStream.close() }
+            runCatching { process.errorStream.close() }
         }
-        onLog("[+] staged ok")
     }
 
     private fun remoteSize(dest: String): Long {
         val process = newProcess(arrayOf("sh", "-c", "wc -c < $dest 2>/dev/null"))
-        if (!process.waitForTimeout(StageTimeoutSeconds, TimeUnit.SECONDS)) {
-            process.destroy()
-            return -1
+        try {
+            if (!process.waitForTimeout(StageTimeoutSeconds, TimeUnit.SECONDS)) {
+                return -1
+            }
+            return process.inputStream.bufferedReader().use { it.readLine()?.trim()?.toLongOrNull() } ?: -1
+        } finally {
+            runCatching { process.destroy() }
+            runCatching { process.inputStream.close() }
+            runCatching { process.errorStream.close() }
         }
-        return process.inputStream.bufferedReader().readLine()?.trim()?.toLongOrNull() ?: -1
     }
 
     private fun sh(command: String) {
         val process = newProcess(arrayOf("sh", "-c", command))
-        if (process.waitForTimeout(StageTimeoutSeconds, TimeUnit.SECONDS)) {
+        try {
+            process.waitForTimeout(StageTimeoutSeconds, TimeUnit.SECONDS)
+        } finally {
+            runCatching { process.destroy() }
             runCatching { process.inputStream.close() }
-        } else {
-            process.destroy()
+            runCatching { process.errorStream.close() }
         }
     }
 
@@ -179,9 +201,14 @@ object ShizukuRunner {
             isDaemon = true
             start()
         }
-        process.waitForTimeout(10, TimeUnit.SECONDS)
-        process.destroy()
-        reader.join(1000)
+        try {
+            process.waitForTimeout(10, TimeUnit.SECONDS)
+        } finally {
+            runCatching { process.destroy() }
+            runCatching { input.close() }
+            runCatching { process.errorStream.close() }
+            runCatching { reader.join(1000) }
+        }
         text.toString().lineSequence().filter { it.isNotEmpty() }.forEach(onLog)
     }
 

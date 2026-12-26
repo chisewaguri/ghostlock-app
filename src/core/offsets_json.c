@@ -3,6 +3,7 @@
 #include "offsets_json.h"
 
 #include <ctype.h>
+#include <errno.h>
 #include <fcntl.h>
 #include <stddef.h>
 #include <stdint.h>
@@ -287,10 +288,13 @@ static void fill_external_entry(struct kernel_offsets *out,
        strncmp(out->uname_r, "5.10.", 5) == 0 ||
        strncmp(out->uname_r, "5.15.", 5) == 0) &&
       !out->compact_waiter) {
+    const char *dot1 = strchr(out->uname_r, '.');
+    const char *dot2 = dot1 ? strchr(dot1 + 1, '.') : NULL;
+    int family_len = dot2 ? (int)(dot2 - out->uname_r) : (int)strlen(out->uname_r);
     fprintf(stderr,
             "warning: imported %.*s entry has no compact_waiter; it will run "
             "the 6.6 rb_node waiter layout and miss\n",
-            (int)(strchr(out->uname_r, '.') - out->uname_r + 2), out->uname_r);
+            family_len, out->uname_r);
   }
 }
 
@@ -299,12 +303,25 @@ int load_offsets_json(const char *path, const char *release,
                       size_t release_buf_cap) {
   int fd = open(path, O_RDONLY);
   if (fd < 0) return -1;
-  ssize_t n = read(fd, g_file_buf, sizeof(g_file_buf) - 1);
+  size_t total = 0;
+  size_t cap = sizeof(g_file_buf) - 1;
+  while (total < cap) {
+    ssize_t r = read(fd, g_file_buf + total, cap - total);
+    if (r < 0) {
+      if (errno == EINTR) continue;
+      close(fd);
+      return -1;
+    }
+    if (r == 0) break;
+    total += (size_t)r;
+  }
+  char extra = 0;
+  ssize_t overflow = (total == cap) ? read(fd, &extra, 1) : 0;
   close(fd);
-  if (n <= 0) return -1;
-  g_file_buf[n] = '\0';
+  if (total == 0 || overflow > 0) return -1;
+  g_file_buf[total] = '\0';
   const char *p = g_file_buf;
-  const char *end = g_file_buf + n;
+  const char *end = g_file_buf + total;
   p = json_skip_ws(p, end);
   if (p < end && *p == '[') {
     p++;
